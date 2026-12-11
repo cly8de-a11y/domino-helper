@@ -163,10 +163,12 @@ class CaptureService : Service() {
     private var prevEnds: IntArray? = null
     @Volatile private var running = false
     @Volatile private var paused = false
-    @Volatile private var mode = 0
+    @Volatile private var mode = 1
     private val kn = Knowledge()
     private var btnBox: LinearLayout? = null
     private var editView: View? = null
+    private var btnMe: TextView? = null
+    private var btnOp: TextView? = null
     @Volatile private var editMode = false
     @Volatile private var fixVer = 0
     private val fix = HashMap<String, IntArray>()
@@ -244,7 +246,7 @@ class CaptureService : Service() {
             tv.gravity = Gravity.CENTER
         }
         bPause.text = "ON"
-        bMode.text = "N"
+        bMode.text = "AI2"
         bEdit.text = "FIX"
         bMe.text = "ME 0"
         bOp.text = "OP 0"
@@ -257,7 +259,7 @@ class CaptureService : Service() {
         }
         bMode.setOnClickListener {
             mode = (mode + 1) % 3
-            bMode.text = if (mode == 0) "N" else if (mode == 1) "S" else "A"
+            bMode.text = "AI" + (mode + 1)
             lastSig = ""
             stable = 0
         }
@@ -296,6 +298,8 @@ class CaptureService : Service() {
         box.addView(bEdit)
         box.addView(bMe)
         box.addView(bOp)
+        btnMe = bMe
+        btnOp = bOp
         val lp2 = WindowManager.LayoutParams(
             -2, -2,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -439,6 +443,21 @@ class CaptureService : Service() {
         val fr0 = f ?: return
         val fr = applyFix(fr0)
         val px = buf ?: return
+        val meRead = ScoreReader.readMe(px, bufSt, w, hh)
+        val opRead = ScoreReader.readOpp(px, bufSt, w, hh)
+        var scoreChanged = false
+        if (meRead != null && meRead != myScore) {
+            myScore = meRead
+            scoreChanged = true
+        }
+        if (opRead != null && opRead != oppScore) {
+            oppScore = opRead
+            scoreChanged = true
+        }
+        if (scoreChanged) ui.post {
+            btnMe?.text = "ME " + myScore
+            btnOp?.text = "OP " + oppScore
+        }
         if (fr.popup) {
             show("popup / draw screen", "", "", null, null, null)
             return
@@ -495,7 +514,7 @@ class CaptureService : Service() {
             }
         }
         val scoreTxt = if (myScore > 0 || oppScore > 0) " " + myScore + "-" + oppScore else ""
-        val modeName = (if (editMode) "FIX: tap top/bottom half of a hand tile to change its pips | " else "") + (if (mode == 0) "normal" else if (mode == 1) "safe" else "aggressive") + scoreTxt
+        val modeName = (if (editMode) "FIX: tap top/bottom half of a hand tile to change its pips | " else "") + (if (mode == 0) "AI fast" else if (mode == 1) "AI normal" else "AI deep") + scoreTxt
         val knTxt = kn.describe()
         val l4base = modeName + (if (knTxt.isEmpty()) "" else " | opp lacks: " + knTxt)
         val l3 = "B:" + fr.board.size + " E:" + (if (ends == null) "?" else ends[0].toString() + "|" + ends[1].toString()) + " opp:" + fr.opp + " stock:" + Math.max(0, un.size - fr.opp)
