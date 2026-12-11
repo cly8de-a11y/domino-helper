@@ -443,8 +443,9 @@ class CaptureService : Service() {
         val fr0 = f ?: return
         val fr = applyFix(fr0)
         val px = buf ?: return
-        val meRead = ScoreReader.readMe(px, bufSt, w, hh)
-        val opRead = ScoreReader.readOpp(px, bufSt, w, hh)
+        // automatic score reading is off for now: set the scores with the ME / OP buttons
+        val meRead: Int? = null
+        val opRead: Int? = null
         var scoreChanged = false
         if (meRead != null && meRead != myScore) {
             myScore = meRead
