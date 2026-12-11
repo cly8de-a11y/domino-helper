@@ -188,7 +188,36 @@ object Engine {
                     myH[hn++] = id(o.a, o.b)
                 }
                 val ne = newEnds[mi]
-                val v = rollout(myH.copyOf(), hn, oppH.copyOf(), m, stockA.copyOf(), sn, ne[0], ne[1], lo, hi, rnd)
+                // 2-ply: the opponent is assumed to play the reply that is worst for me, then random play.
+                // If I have no tile left after this move, the round is over and there is no reply.
+                var worst = Int.MAX_VALUE
+                var anyReply = false
+                if (hn > 0) {
+                    for (k in 0 until m) {
+                        val oc = oppH[k]
+                        val ol = lo[oc]
+                        val oh = hi[oc]
+                        for (side in 0..1) {
+                            if (side == 1 && ne[0] == ne[1]) continue
+                            val e = if (side == 0) ne[0] else ne[1]
+                            if (ol != e && oh != e) continue
+                            anyReply = true
+                            val nv = if (ol == e) oh else ol
+                            val rn0 = if (side == 0) nv else ne[0]
+                            val rn1 = if (side == 0) ne[1] else nv
+                            val op2 = IntArray(28)
+                            var c = 0
+                            for (q in 0 until m) {
+                                if (q == k) continue
+                                op2[c] = oppH[q]
+                                c++
+                            }
+                            val rv = rollout(myH.copyOf(), hn, op2, m - 1, stockA.copyOf(), sn, rn0, rn1, lo, hi, rnd, false)
+                            if (rv < worst) worst = rv
+                        }
+                    }
+                }
+                val v = if (anyReply) worst else rollout(myH.copyOf(), hn, oppH.copyOf(), m, stockA.copyOf(), sn, ne[0], ne[1], lo, hi, rnd)
                 var u = v.toDouble()
                 if (v > 0 && myScore + v >= 100) u += 60.0
                 if (v < 0 && oppScore - v >= 100) u -= 60.0
@@ -206,13 +235,13 @@ object Engine {
 
     // plays one random game to the end; result = points I win (+) or lose (-)
     private fun rollout(my: IntArray, myN0: Int, op: IntArray, opN0: Int, stock: IntArray, stN0: Int,
-                        e0i: Int, e1i: Int, lo: IntArray, hi: IntArray, rnd: Random): Int {
+                        e0i: Int, e1i: Int, lo: IntArray, hi: IntArray, rnd: Random, startOpp: Boolean = true): Int {
         var myN = myN0
         var opN = opN0
         var stN = stN0
         var e0 = e0i
         var e1 = e1i
-        var oppTurn = true
+        var oppTurn = startOpp
         var passes = 0
         var guard = 0
         while (guard++ < 200) {
