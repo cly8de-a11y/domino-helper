@@ -52,8 +52,8 @@ jobs:
                   applicationId 'com.domino.helper'
                   minSdk 26
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -251,7 +251,7 @@ jobs:
                   }
                   val merged = ArrayList<IntArray>()
                   for (r in runs) {
-                      if (merged.isNotEmpty() && r[0] - merged[merged.size - 1][1] < 4) {
+                      if (merged.isNotEmpty() && r[0] - merged[merged.size - 1][1] < 2) {
                           merged[merged.size - 1][1] = r[1]
                       } else {
                           merged.add(r)
@@ -259,47 +259,56 @@ jobs:
                   }
                   val out = ArrayList<HandTile>()
                   for (r in merged) {
-                      val x0 = r[0]
-                      val x1 = r[1]
-                      val tw = x1 - x0
-                      if (tw < w * 0.07) continue
+                      val rx0 = r[0]
+                      val rx1 = r[1]
+                      val rw = rx1 - rx0
+                      if (rw < w * 0.07) continue
                       var ty0 = -1
                       var ty1 = -1
                       for (y in y0 until y1) {
                           var c = 0
-                          for (x in x0 until x1) if (isBody(px[y * st + x])) c++
-                          if (c > tw * 0.5) {
+                          for (x in rx0 until rx1) if (isBody(px[y * st + x])) c++
+                          if (c > rw * 0.3) {
                               if (ty0 < 0) ty0 = y
                               ty1 = y
                           }
                       }
-                      if (ty0 < 0 || ty1 - ty0 < tw) continue
-                      var sum = 0L
-                      var n = 0
-                      var yy = ty0
-                      while (yy <= ty1) {
-                          var xx = x0
-                          while (xx < x1) {
-                              val c = px[yy * st + xx]
-                              if (isBody(c)) {
-                                  sum += lum(c)
-                                  n++
+                      if (ty0 < 0) continue
+                      val th = ty1 - ty0
+                      val etw = th / 2.05
+                      if (etw < w * 0.06) continue
+                      val cnt = max(1, Math.round(rw / etw).toInt())
+                      for (k in 0 until cnt) {
+                          val x0 = rx0 + rw * k / cnt
+                          val x1 = rx0 + rw * (k + 1) / cnt
+                          val tw = x1 - x0
+                          var sum = 0L
+                          var n = 0
+                          var yy = ty0
+                          while (yy <= ty1) {
+                              var xx = x0
+                              while (xx < x1) {
+                                  val c = px[yy * st + xx]
+                                  if (isBody(c)) {
+                                      sum += lum(c)
+                                      n++
+                                  }
+                                  xx += 2
                               }
-                              xx += 2
+                              yy += 2
                           }
-                          yy += 2
+                          if (n == 0) continue
+                          val base = (sum / n).toInt()
+                          val thr = base * 45 / 100
+                          val mid = (ty0 + ty1) / 2
+                          val ins = max(4, tw / 18)
+                          val mg = max(6, tw / 20)
+                          val minA = max(4, tw * tw / 130)
+                          val maxA = tw * tw / 18
+                          val ca = countPips(px, st, x0 + ins, ty0 + ins, x1 - ins, mid - mg, thr, minA, maxA)
+                          val cb = countPips(px, st, x0 + ins, mid + mg, x1 - ins, ty1 - ins, thr, minA, maxA)
+                          out.add(HandTile(x0, x1, ty0, ty1, ca, cb, base > 150))
                       }
-                      if (n == 0) continue
-                      val base = (sum / n).toInt()
-                      val thr = base * 45 / 100
-                      val mid = (ty0 + ty1) / 2
-                      val ins = max(4, tw / 18)
-                      val mg = max(6, tw / 20)
-                      val minA = max(4, tw * tw / 130)
-                      val maxA = tw * tw / 18
-                      val ca = countPips(px, st, x0 + ins, ty0 + ins, x1 - ins, mid - mg, thr, minA, maxA)
-                      val cb = countPips(px, st, x0 + ins, mid + mg, x1 - ins, ty1 - ins, thr, minA, maxA)
-                      out.add(HandTile(x0, x1, ty0, ty1, ca, cb, base > 150))
                   }
                   return out
               }
@@ -468,7 +477,15 @@ jobs:
                   return hi * (hi + 1) / 2 + lo
               }
 
-              fun computeEnds(board: List<BoardTile>, prev: IntArray?): IntArray? {
+              private fun consistent(hand: List<HandTile>, e1: Int, e2: Int): Boolean {
+                  for (t in hand) {
+                      val has = t.a == e1 || t.b == e1 || t.a == e2 || t.b == e2
+                      if (has != t.playable) return false
+                  }
+                  return true
+              }
+
+              fun computeEnds(board: List<BoardTile>, hand: List<HandTile>, prev: IntArray?): IntArray? {
                   if (board.isEmpty()) return null
                   val cnt = IntArray(7)
                   for (t in board) {
@@ -477,12 +494,31 @@ jobs:
                   }
                   val odd = ArrayList<Int>()
                   for (n in 0..6) if (cnt[n] % 2 == 1) odd.add(n)
-                  if (odd.size == 2) return intArrayOf(odd[0], odd[1])
-                  if (odd.isEmpty()) {
-                      if (board.size == 1) return intArrayOf(board[0].a, board[0].a)
-                      if (prev != null && cnt[prev[0]] > 0) return intArrayOf(prev[0], prev[0])
+                  var par: IntArray? = null
+                  if (odd.size == 2) par = intArrayOf(odd[0], odd[1])
+                  else if (odd.isEmpty()) {
+                      if (board.size == 1) par = intArrayOf(board[0].a, board[0].a)
+                      else if (prev != null && cnt[prev[0]] > 0) par = intArrayOf(prev[0], prev[0])
                   }
-                  return null
+                  var anyPlay = false
+                  for (t in hand) if (t.playable) anyPlay = true
+                  if (!anyPlay) return par
+                  if (par != null && consistent(hand, par[0], par[1])) return par
+                  var bestPair: IntArray? = null
+                  var bestScore = -1
+                  for (e1 in 0..6) {
+                      for (e2 in e1..6) {
+                          if (!consistent(hand, e1, e2)) continue
+                          var sc = 0
+                          if (odd.contains(e1)) sc++
+                          if (e2 != e1 && odd.contains(e2)) sc++
+                          if (sc > bestScore) {
+                              bestScore = sc
+                              bestPair = intArrayOf(e1, e2)
+                          }
+                      }
+                  }
+                  return bestPair ?: par
               }
 
               fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int): Move? {
@@ -527,7 +563,10 @@ jobs:
                   val tiles = ArrayList<HandTile>()
                   val idxs = ArrayList<Int>()
                   val newEnds = ArrayList<IntArray>()
+                  var anyPlay = false
+                  for (t in hand) if (t.playable) anyPlay = true
                   for (t in hand) {
+                      if (anyPlay && !t.playable) continue
                       for (i in 0..1) {
                           if (i == 1 && ends[0] == ends[1]) continue
                           if (t.a != ends[i] && t.b != ends[i]) continue
@@ -651,6 +690,7 @@ jobs:
               var handRect: RectF? = null
               var handArrow: FloatArray? = null
               var boardArrow: FloatArray? = null
+              var dots: FloatArray? = null
               private val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
               override fun onDraw(cv: Canvas) {
@@ -680,6 +720,16 @@ jobs:
                   if (ha != null) arrow(cv, ha[0], ha[1], 0f, 1f, ha[2])
                   val ba = boardArrow
                   if (ba != null) arrow(cv, ba[0], ba[1], ba[2], ba[3], ba[4])
+                  val dt = dots
+                  if (dt != null) {
+                      p.style = Paint.Style.FILL
+                      p.color = Color.GREEN
+                      var i = 0
+                      while (i + 1 < dt.size) {
+                          cv.drawCircle(dt[i], dt[i + 1], 6f, p)
+                          i += 2
+                      }
+                  }
                   cv.restore()
               }
 
@@ -777,7 +827,7 @@ jobs:
                   return START_NOT_STICKY
               }
 
-              private fun show(l1: String, l2: String, l3: String, hr: RectF?, ha: FloatArray?, ba: FloatArray?) {
+              private fun show(l1: String, l2: String, l3: String, hr: RectF?, ha: FloatArray?, ba: FloatArray?, dots: FloatArray? = null) {
                   ui.post {
                       val v = view
                       if (v != null) {
@@ -787,6 +837,7 @@ jobs:
                           v.handRect = hr
                           v.handArrow = ha
                           v.boardArrow = ba
+                          v.dots = dots
                           v.invalidate()
                       }
                   }
@@ -843,13 +894,18 @@ jobs:
                   }
                   if (stable < 2) return
                   if (fr.board.isEmpty()) prevEnds = null
-                  val ends = Engine.computeEnds(fr.board, prevEnds)
+                  val ends = Engine.computeEnds(fr.board, fr.hand, prevEnds)
                   if (ends != null) prevEnds = ends
                   val l1 = fmtHand(fr) + " O:" + fr.opp
                   val l3 = "B:" + fr.board.size + " E:" + (if (ends == null) "?" else ends[0].toString() + "|" + ends[1].toString())
+                  val dots = FloatArray(fr.board.size * 2)
+                  for (k in fr.board.indices) {
+                      dots[k * 2] = fr.board[k].cx.toFloat()
+                      dots[k * 2 + 1] = fr.board[k].cy.toFloat()
+                  }
                   val mv = Engine.best(fr.hand, fr.board, ends, fr.opp)
                   if (mv == null) {
-                      show(l1, if (fr.hand.isEmpty()) "no hand found" else "no move: draw / pass", l3, null, null, null)
+                      show(l1, if (fr.hand.isEmpty()) "no hand found" else "no move: draw / pass", l3, null, null, null, dots)
                       return
                   }
                   val tl = mv.tile
@@ -868,7 +924,7 @@ jobs:
                   } else if (fr.board.isEmpty()) {
                       txt += " (first move)"
                   }
-                  show(l1, txt, l3, rect, ha, ba)
+                  show(l1, txt, l3, rect, ha, ba, dots)
               }
 
               private val tick = object : Runnable {
