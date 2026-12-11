@@ -73,7 +73,7 @@ object Engine {
     }
 
     // mode: 0 normal, 1 safe, 2 aggressive
-    fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int, kn: Knowledge, mode: Int): Move? {
+    fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int, kn: Knowledge, mode: Int, myScore: Int, oppScore: Int): Move? {
         if (hand.isEmpty()) return null
         if (board.isEmpty()) {
             var bt: HandTile? = null
@@ -134,7 +134,7 @@ object Engine {
 
         // endgame: stock empty -> opponent hand is known exactly
         if (unk.size == n && hand.size <= 7 && n <= 7) {
-            val r = solveEnd(hand, unk, lo, hi, ends, tiles, idxs)
+            val r = solveEnd(hand, unk, lo, hi, ends, tiles, idxs, myScore, oppScore)
             if (r != null) return r
         }
 
@@ -181,6 +181,14 @@ object Engine {
             wPips = 0.2
             wFlex = 0.5
         }
+        if (oppScore >= 70) {
+            wPips += 0.4
+            wFlex += 0.2
+        }
+        if (myScore >= 70) {
+            wFlex += 0.4
+            wPips += 0.2
+        }
         var bm = 0
         var bsc = -1e9
         var bavg = 0.0
@@ -215,7 +223,7 @@ object Engine {
     private val memo = HashMap<Int, Int>()
 
     private fun solveEnd(hand: List<HandTile>, unk: List<Int>, lo: IntArray, hi: IntArray, ends: IntArray,
-                         tiles: List<HandTile>, idxs: List<Int>): Move? {
+                         tiles: List<HandTile>, idxs: List<Int>, myScore: Int, oppScore: Int): Move? {
         sA = IntArray(hand.size) { hand[it].a }
         sB = IntArray(hand.size) { hand[it].b }
         tA = IntArray(unk.size) { lo[unk[it]] }
@@ -234,14 +242,18 @@ object Engine {
             val ne0 = if (idxs[mi] == 0) v else ends[0]
             val ne1 = if (idxs[mi] == 0) ends[1] else v
             val value = solve(myAll and (1 shl hi2).inv(), opAll, ne0, ne1, false, false)
-            if (value > bestV) {
-                bestV = value
+            var adj = value
+            if (value > 0 && myScore + value >= 100) adj += 1000
+            if (value < 0 && oppScore - value >= 100) adj -= 1000
+            if (adj > bestV) {
+                bestV = adj
                 bm = mi
             }
             tie++
         }
         if (bm < 0) return null
-        val txt = "endgame solved: " + (if (bestV > 0) "win +" + bestV else if (bestV < 0) "lose " + bestV else "draw") + " pts"
+        val shown = if (bestV > 500) bestV - 1000 else if (bestV < -500) bestV + 1000 else bestV
+        val txt = "endgame solved: " + (if (bestV > 500) "WIN GAME +" + shown else if (bestV < -500) "lose game " + shown else if (shown > 0) "win +" + shown else if (shown < 0) "lose " + shown else "draw") + " pts"
         return Move(tiles[bm], idxs[bm], bestV.toDouble(), 0.0, txt)
     }
 
