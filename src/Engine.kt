@@ -73,7 +73,7 @@ object Engine {
     }
 
     // mode: 0 normal, 1 safe, 2 aggressive
-    fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int, kn: Knowledge, mode: Int, myScore: Int, oppScore: Int): Move? {
+    fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int, kn: Knowledge, level: Int, myScore: Int, oppScore: Int): Move? {
         if (hand.isEmpty()) return null
         if (board.isEmpty()) {
             var bt: HandTile? = null
@@ -138,82 +138,146 @@ object Engine {
             if (r != null) return r
         }
 
-        // candidates for the opponent hand (respect what we learned from his passes)
+        // Monte Carlo: guess the hidden hands many times, play every candidate move to the end of the game
+        // (both sides play legal moves at random) and keep the move with the best average points.
         val cand = ArrayList<Int>()
         for (u in unk) {
             if (kn.hard[lo[u]] || kn.hard[hi[u]]) continue
             cand.add(u)
         }
-        val pool0 = if (cand.size >= n) cand else unk
+        val useCand = cand.size >= n
+        val samples = if (level == 0) 500 else if (level == 1) 1500 else 4000
         val keys = DoubleArray(28)
-        val sums = DoubleArray(tiles.size)
-        val rnd = Random(7)
-        val samples = 150
+        val rnd = Random(System.nanoTime())
+        val total = DoubleArray(tiles.size)
+        val wins = IntArray(tiles.size)
         val order = ArrayList<Int>()
+        val oppH = IntArray(28)
+        val stockA = IntArray(28)
+        val myH = IntArray(28)
         for (s in 0 until samples) {
             order.clear()
-            order.addAll(pool0)
+            order.addAll(if (useCand) cand else unk)
             for (u in order) {
                 keys[u] = rnd.nextDouble() + (if (kn.soft[lo[u]] || kn.soft[hi[u]]) 0.35 else 0.0)
             }
             java.util.Collections.sort(order, java.util.Comparator<Int> { x, y -> keys[x].compareTo(keys[y]) })
             val m = minOf(n, order.size)
-            for (mi in tiles.indices) {
-                val ne = newEnds[mi]
-                var c = 0
-                for (i in 0 until m) {
-                    val tl = lo[order[i]]
-                    val th = hi[order[i]]
-                    if (tl == ne[0] || tl == ne[1] || th == ne[0] || th == ne[1]) c++
-                }
-                sums[mi] += c.toDouble()
+            val inOpp = BooleanArray(28)
+            for (i in 0 until m) {
+                oppH[i] = order[i]
+                inOpp[order[i]] = true
             }
-        }
-        var wBlock = 3.0
-        var wPips = 0.4
-        var wFlex = 0.7
-        if (mode == 1) {
-            wBlock = 2.5
-            wPips = 0.8
-            wFlex = 1.0
-        } else if (mode == 2) {
-            wBlock = 5.0
-            wPips = 0.2
-            wFlex = 0.5
-        }
-        if (oppScore >= 70) {
-            wPips += 0.4
-            wFlex += 0.2
-        }
-        if (myScore >= 70) {
-            wFlex += 0.4
-            wPips += 0.2
+            var sn = 0
+            for (u in unk) if (!inOpp[u]) stockA[sn++] = u
+            for (i in sn - 1 downTo 1) {
+                val j = rnd.nextInt(i + 1)
+                val tmp = stockA[i]
+                stockA[i] = stockA[j]
+                stockA[j] = tmp
+            }
+            for (mi in tiles.indices) {
+                val t = tiles[mi]
+                var hn = 0
+                var skipped = false
+                for (o in hand) {
+                    if (o === t && !skipped) {
+                        skipped = true
+                        continue
+                    }
+                    myH[hn++] = id(o.a, o.b)
+                }
+                val ne = newEnds[mi]
+                val v = rollout(myH.copyOf(), hn, oppH.copyOf(), m, stockA.copyOf(), sn, ne[0], ne[1], lo, hi, rnd)
+                var u = v.toDouble()
+                if (v > 0 && myScore + v >= 100) u += 60.0
+                if (v < 0 && oppScore - v >= 100) u -= 60.0
+                total[mi] += u
+                if (v > 0) wins[mi]++
+            }
         }
         var bm = 0
-        var bsc = -1e9
-        var bavg = 0.0
-        var bflex = 0
-        for (mi in tiles.indices) {
-            val avg = sums[mi] / samples
-            val t = tiles[mi]
-            val ne = newEnds[mi]
-            // my follow-ups: tiles left in my hand that fit the new ends
-            var flex = 0
-            for (o in hand) {
-                if (o === t) continue
-                if (o.a == ne[0] || o.a == ne[1] || o.b == ne[0] || o.b == ne[1]) flex++
+        for (mi in tiles.indices) if (total[mi] > total[bm]) bm = mi
+        val ev = total[bm] / samples
+        val wr = 100.0 * wins[bm] / samples
+        val why = "AI " + samples + " games: avg " + String.format("%+.1f", ev) + " pts, win " + String.format("%.0f", wr) + "%"
+        return Move(tiles[bm], idxs[bm], ev, 0.0, why)
+    }
+
+    // plays one random game to the end; result = points I win (+) or lose (-)
+    private fun rollout(my: IntArray, myN0: Int, op: IntArray, opN0: Int, stock: IntArray, stN0: Int,
+                        e0i: Int, e1i: Int, lo: IntArray, hi: IntArray, rnd: Random): Int {
+        var myN = myN0
+        var opN = opN0
+        var stN = stN0
+        var e0 = e0i
+        var e1 = e1i
+        var oppTurn = true
+        var passes = 0
+        var guard = 0
+        while (guard++ < 200) {
+            if (myN == 0) {
+                var s = 0
+                for (i in 0 until opN) s += lo[op[i]] + hi[op[i]]
+                return s
             }
-            var sc = -wBlock * avg + wPips * (t.a + t.b) + wFlex * flex + (if (t.a == t.b) 1.0 else 0.0)
-            if (hand.size == 1) sc += 1000.0
-            if (sc > bsc) {
-                bsc = sc
-                bm = mi
-                bavg = avg
-                bflex = flex
+            if (opN == 0) {
+                var s = 0
+                for (i in 0 until myN) s += lo[my[i]] + hi[my[i]]
+                return -s
             }
+            val h = if (oppTurn) op else my
+            val hn = if (oppTurn) opN else myN
+            var cnt = 0
+            for (i in 0 until hn) {
+                val l = lo[h[i]]
+                val hh = hi[h[i]]
+                if (l == e0 || hh == e0) cnt++
+                if (e1 != e0 && (l == e1 || hh == e1)) cnt++
+            }
+            if (cnt == 0) {
+                if (stN > 0) {
+                    val tile = stock[--stN]
+                    if (oppTurn) op[opN++] = tile else my[myN++] = tile
+                    continue
+                }
+                passes++
+                if (passes >= 2) {
+                    var sm = 0
+                    for (i in 0 until myN) sm += lo[my[i]] + hi[my[i]]
+                    var so = 0
+                    for (i in 0 until opN) so += lo[op[i]] + hi[op[i]]
+                    return if (sm < so) so else if (so < sm) -sm else 0
+                }
+                oppTurn = !oppTurn
+                continue
+            }
+            var pick = rnd.nextInt(cnt)
+            var done = false
+            var i = 0
+            while (i < hn && !done) {
+                val l = lo[h[i]]
+                val hh = hi[h[i]]
+                for (side in 0..1) {
+                    val e = if (side == 0) e0 else e1
+                    if (side == 1 && e1 == e0) continue
+                    if (l != e && hh != e) continue
+                    if (pick == 0) {
+                        val nv = if (l == e) hh else l
+                        if (side == 0) e0 = nv else e1 = nv
+                        h[i] = h[hn - 1]
+                        if (oppTurn) opN-- else myN--
+                        done = true
+                        break
+                    }
+                    pick--
+                }
+                i++
+            }
+            passes = 0
+            oppTurn = !oppTurn
         }
-        val why = "opp can reply ~" + String.format("%.1f", bavg) + " of " + n + ", my follow-ups " + bflex
-        return Move(tiles[bm], idxs[bm], bsc, bavg, why)
+        return 0
     }
 
     private var sA = IntArray(0)
