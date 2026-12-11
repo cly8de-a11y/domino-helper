@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import java.util.HashMap
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -25,6 +26,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -84,18 +86,18 @@ class OverlayView(c: Context) : View(c) {
         val us = unseen
         if (us != null) {
             val sh = resources.displayMetrics.heightPixels.toFloat()
+            val sw = resources.displayMetrics.widthPixels.toFloat()
             val tw = 80f
             val th = 36f
-            val gap = 8f
-            val perRow = 12
-            val y0 = sh * 0.948f
+            val rowH = th + 8f
+            val x = sw - tw - 12f
+            val y0 = sh / 2f - us.size * rowH / 2f
             var k = 0
             for (id in us) {
                 var hi = 0
                 while ((hi + 1) * (hi + 2) / 2 <= id) hi++
                 val lo = id - hi * (hi + 1) / 2
-                val x = 14f + (k % perRow) * (tw + gap)
-                val y = y0 + (k / perRow) * (th + 8f)
+                val y = y0 + k * rowH
                 p.style = Paint.Style.FILL
                 p.color = Color.rgb(245, 240, 220)
                 cv.drawRoundRect(RectF(x, y, x + tw, y + th), 6f, 6f, p)
@@ -164,6 +166,12 @@ class CaptureService : Service() {
     @Volatile private var mode = 0
     private val kn = Knowledge()
     private var btnBox: LinearLayout? = null
+    private var editView: View? = null
+    @Volatile private var editMode = false
+    @Volatile private var fixVer = 0
+    private val fix = HashMap<String, IntArray>()
+    @Volatile private var myScore = 0
+    @Volatile private var oppScore = 0
     private var myHandSize = -1
     private var myBoardSize = 0
     private var lastBoardSize = 0
@@ -222,10 +230,13 @@ class CaptureService : Service() {
             PixelFormat.TRANSLUCENT)
         wmg.addView(v, lp)
         val box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
+        box.orientation = LinearLayout.HORIZONTAL
         val bPause = TextView(this)
         val bMode = TextView(this)
-        for (tv in arrayOf(bPause, bMode)) {
+        val bEdit = TextView(this)
+        val bMe = TextView(this)
+        val bOp = TextView(this)
+        for (tv in arrayOf(bPause, bMode, bEdit, bMe, bOp)) {
             tv.setTextColor(Color.YELLOW)
             tv.textSize = 15f
             tv.setBackgroundColor(Color.rgb(20, 20, 20))
@@ -234,6 +245,9 @@ class CaptureService : Service() {
         }
         bPause.text = "ON"
         bMode.text = "N"
+        bEdit.text = "FIX"
+        bMe.text = "ME 0"
+        bOp.text = "OP 0"
         bPause.setOnClickListener {
             paused = !paused
             bPause.text = if (paused) "OFF" else "ON"
@@ -247,15 +261,48 @@ class CaptureService : Service() {
             lastSig = ""
             stable = 0
         }
+        bEdit.setOnClickListener {
+            setEdit(!editMode)
+            bEdit.text = if (editMode) "FIX*" else "FIX"
+        }
+        bMe.setOnClickListener {
+            myScore = (myScore + 1) % 100
+            bMe.text = "ME " + myScore
+            lastSig = ""
+            stable = 0
+        }
+        bMe.setOnLongClickListener {
+            myScore = (myScore + 10) % 100
+            bMe.text = "ME " + myScore
+            lastSig = ""
+            stable = 0
+            true
+        }
+        bOp.setOnClickListener {
+            oppScore = (oppScore + 1) % 100
+            bOp.text = "OP " + oppScore
+            lastSig = ""
+            stable = 0
+        }
+        bOp.setOnLongClickListener {
+            oppScore = (oppScore + 10) % 100
+            bOp.text = "OP " + oppScore
+            lastSig = ""
+            stable = 0
+            true
+        }
         box.addView(bPause)
         box.addView(bMode)
+        box.addView(bEdit)
+        box.addView(bMe)
+        box.addView(bOp)
         val lp2 = WindowManager.LayoutParams(
             -2, -2,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT)
-        lp2.gravity = Gravity.TOP or Gravity.END
-        lp2.y = (hh * 0.78).toInt()
+        lp2.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        lp2.y = 30
         wmg.addView(box, lp2)
         btnBox = box
         val t = HandlerThread("analyzer")
@@ -269,6 +316,64 @@ class CaptureService : Service() {
     }
 
     @Volatile private var unseenIds: IntArray? = null
+
+    private fun setEdit(on: Boolean) {
+        val wmg = wm ?: return
+        if (on && editView == null) {
+            val ev = View(this)
+            ev.setOnTouchListener { _, e ->
+                if (e.action == MotionEvent.ACTION_UP) tapHand(e.rawX, e.rawY)
+                true
+            }
+            val lp = WindowManager.LayoutParams(
+                w, (hh * 0.16).toInt(),
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT)
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.y = (hh * 0.72).toInt()
+            wmg.addView(ev, lp)
+            editView = ev
+            editMode = true
+        } else if (!on) {
+            editView?.let {
+                try {
+                    wmg.removeView(it)
+                } catch (e: Exception) {
+                }
+            }
+            editView = null
+            editMode = false
+        }
+        lastSig = ""
+        stable = 0
+    }
+
+    private fun tapHand(rx: Float, ry: Float) {
+        val raw = lastF?.hand ?: return
+        for (t in raw) {
+            if (rx < t.x0 || rx > t.x1) continue
+            val key = t.a.toString() + "-" + t.b
+            val cur = fix[key] ?: intArrayOf(t.a, t.b)
+            val nv = intArrayOf(cur[0], cur[1])
+            if (ry < (t.y0 + t.y1) / 2f) nv[0] = (nv[0] + 1) % 7 else nv[1] = (nv[1] + 1) % 7
+            fix[key] = nv
+            fixVer++
+            lastSig = ""
+            stable = 0
+            return
+        }
+    }
+
+    private fun applyFix(f: FrameInfo): FrameInfo {
+        if (fix.isEmpty()) return f
+        val hand = ArrayList<HandTile>()
+        for (t in f.hand) {
+            val v = fix[t.a.toString() + "-" + t.b]
+            if (v == null) hand.add(t) else hand.add(HandTile(t.x0, t.x1, t.y0, t.y1, v[0], v[1], t.playable))
+        }
+        return FrameInfo(hand, f.board, f.opp, f.popup, f.myTurn)
+    }
 
     private fun show(l1: String, l2: String, l3: String, hr: RectF?, ha: FloatArray?, ba: FloatArray?, dots: FloatArray? = null, l4: String = "") {
         ui.post {
@@ -320,7 +425,7 @@ class CaptureService : Service() {
             for (t in f.hand) sig.append(t.a).append(t.b).append(if (t.playable) "p" else "n").append(",")
             sig.append("|")
             for (t in f.board) sig.append(t.a).append(t.b).append("@").append(t.cx / 20).append("/").append(t.cy / 20).append(",")
-            sig.append("|").append(f.opp).append(f.popup).append(f.myTurn)
+            sig.append("|").append(f.opp).append(f.popup).append(f.myTurn).append("|").append(fixVer).append(myScore).append(oppScore).append(mode)
             val s = sig.toString()
             if (s == lastSig) stable++ else {
                 lastSig = s
@@ -331,7 +436,8 @@ class CaptureService : Service() {
             f = lastF
             if (f != null) stable++
         }
-        val fr = f ?: return
+        val fr0 = f ?: return
+        val fr = applyFix(fr0)
         val px = buf ?: return
         if (fr.popup) {
             show("popup / draw screen", "", "", null, null, null)
@@ -350,6 +456,7 @@ class CaptureService : Service() {
         unseenIds = un.toIntArray()
         if (fr.board.isEmpty() || fr.board.size < lastBoardSize - 1) {
             kn.clear()
+            fix.clear()
             haveSnap = false
             myHandSize = -1
         }
@@ -387,7 +494,8 @@ class CaptureService : Service() {
                 sPeak = fr.opp
             }
         }
-        val modeName = if (mode == 0) "normal" else if (mode == 1) "safe" else "aggressive"
+        val scoreTxt = if (myScore > 0 || oppScore > 0) " " + myScore + "-" + oppScore else ""
+        val modeName = (if (editMode) "FIX: tap top/bottom half of a hand tile to change its pips | " else "") + (if (mode == 0) "normal" else if (mode == 1) "safe" else "aggressive") + scoreTxt
         val knTxt = kn.describe()
         val l4base = modeName + (if (knTxt.isEmpty()) "" else " | opp lacks: " + knTxt)
         val l3 = "B:" + fr.board.size + " E:" + (if (ends == null) "?" else ends[0].toString() + "|" + ends[1].toString()) + " opp:" + fr.opp + " stock:" + Math.max(0, un.size - fr.opp)
@@ -400,7 +508,7 @@ class CaptureService : Service() {
             show(l1, "wait: opponent's turn", l3, null, null, null, dots, l4base)
             return
         }
-        val mv = Engine.best(fr.hand, fr.board, ends, fr.opp, kn, mode)
+        val mv = Engine.best(fr.hand, fr.board, ends, fr.opp, kn, mode, myScore, oppScore)
         if (mv == null) {
             show(l1, if (fr.hand.isEmpty()) "no hand found" else "no move: draw / pass", l3, null, null, null, dots, l4base)
             return
@@ -443,6 +551,7 @@ class CaptureService : Service() {
         try {
             view?.let { wm?.removeView(it) }
             btnBox?.let { wm?.removeView(it) }
+            editView?.let { wm?.removeView(it) }
         } catch (e: Exception) {
         }
         reader?.close()
