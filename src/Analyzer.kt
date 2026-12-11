@@ -218,6 +218,33 @@ object Analyzer {
         return best
     }
 
+    private fun ivoryAt(px: IntArray, st: Int, w: Int, h: Int, x: Int, y: Int, minL: Int): Boolean {
+        if (x < 0 || x >= w || y < 0 || y >= h) return false
+        val c = px[y * st + x]
+        return lum(c) > minL && sat(c) < 50
+    }
+
+    private fun bodyOk(px: IntArray, st: Int, w: Int, h: Int, cx: Double, cy: Double, len: Double, hz: Boolean): Boolean {
+        val t = len / 0.77
+        val far = IntArray(2)
+        val near = IntArray(2)
+        val sgs = intArrayOf(-1, 1)
+        for (si in 0..1) {
+            val sg = sgs[si]
+            for (f in doubleArrayOf(-0.4, -0.2, 0.0, 0.2, 0.4)) {
+                val x = if (hz) cx + f * len else cx + sg * 0.42 * t
+                val y = if (hz) cy + sg * 0.42 * t else cy + f * len
+                if (ivoryAt(px, st, w, h, x.toInt(), y.toInt(), 165)) far[si]++
+            }
+            for (f in doubleArrayOf(-0.3, 0.0, 0.3)) {
+                val x = if (hz) cx + f * len else cx + sg * 5
+                val y = if (hz) cy + sg * 5 else cy + f * len
+                if (ivoryAt(px, st, w, h, x.toInt(), y.toInt(), 195)) near[si]++
+            }
+        }
+        return far[0] >= 3 && far[1] >= 3 && near[0] >= 2 && near[1] >= 2
+    }
+
     private fun detectBoard(px: IntArray, st: Int, w: Int, h: Int): List<BoardTile> {
         val by0 = (h * 0.27).toInt()
         val by1 = (h * 0.72).toInt()
@@ -230,7 +257,7 @@ object Analyzer {
         val minBlob = max(8, (30.0 * w * w / (1171.0 * 1171.0)).toInt())
         var next = 0
         for (yy in 0 until bh) {
-            for (xx in 0 until w) {
+            for (xx in 0 until w - 100) {
                 val i0 = yy * w + xx
                 if (lab[i0] != 0) continue
                 if (!isDark(px[(by0 + yy) * st + xx])) continue
@@ -259,7 +286,7 @@ object Analyzer {
                     for (k in 0..3) {
                         val nx = cx + DX[k]
                         val ny = cy + DY[k]
-                        if (nx < 0 || nx >= w || ny < 0 || ny >= bh) continue
+                        if (nx < 0 || nx >= w - 100 || ny < 0 || ny >= bh) continue
                         val ni = ny * w + nx
                         if (lab[ni] != 0) continue
                         if (!isDark(px[(by0 + ny) * st + nx])) continue
@@ -271,11 +298,39 @@ object Analyzer {
                 val ch = mxy - mny + 1
                 val lo = min(cw, ch)
                 val hi = max(cw, ch)
-                if (lo <= thick && hi >= w * 0.015 && area >= 0.5 * cw * ch) {
+                if (lo <= thick && hi >= max(4, (w * 0.004).toInt()) && area >= 0.5 * cw * ch) {
                     segs.add(intArrayOf(mnx, by0 + mny, mxx, by0 + mxy, if (cw > ch) 1 else 0))
                 } else if (area >= minBlob && cw.toDouble() / ch in 0.6..1.6) {
                     blobs.add(doubleArrayOf(sx.toDouble() / area, by0 + sy.toDouble() / area, area.toDouble()))
                 }
+            }
+        }
+        val gapMax = max(4, (w * 0.006).toInt())
+        var changed = true
+        while (changed) {
+            changed = false
+            var i = 0
+            loop@ while (i < segs.size) {
+                var j = i + 1
+                while (j < segs.size) {
+                    val p = segs[i]
+                    val q = segs[j]
+                    if (p[4] == q[4]) {
+                        val hz = p[4] == 1
+                        val perp = if (hz) abs((p[1] + p[3]) - (q[1] + q[3])) / 2 else abs((p[0] + p[2]) - (q[0] + q[2])) / 2
+                        if (perp <= 2) {
+                            val gap = if (hz) max(p[0], q[0]) - min(p[2], q[2]) else max(p[1], q[1]) - min(p[3], q[3])
+                            if (gap <= gapMax) {
+                                segs[i] = intArrayOf(min(p[0], q[0]), min(p[1], q[1]), max(p[2], q[2]), max(p[3], q[3]), p[4])
+                                segs.removeAt(j)
+                                changed = true
+                                break@loop
+                            }
+                        }
+                    }
+                    j++
+                }
+                i++
             }
         }
         val pairs = ArrayList<DoubleArray>()
@@ -320,9 +375,20 @@ object Analyzer {
             val len = if (hz) p[2] - p[0] + 1 else p[3] - p[1] + 1
             if (len >= w * 0.04) divs.add(doubleArrayOf(((p[0] + p[2]) / 2).toDouble(), ((p[1] + p[3]) / 2).toDouble(), len.toDouble(), if (hz) 1.0 else 0.0))
         }
+        // keep only dividers that really sit inside an ivory tile (drops shadows / joints between tiles)
+        val valid = ArrayList<DoubleArray>()
+        for (d in divs) if (bodyOk(px, st, w, h, d[0], d[1], d[2], d[3] > 0.5)) valid.add(d)
+        // learn the real divider length of this screen and drop outliers
+        var cal = 0.0
+        if (valid.size >= 2) {
+            val lens = DoubleArray(valid.size) { valid[it][2] }
+            lens.sort()
+            cal = lens[lens.size / 2]
+        }
         val out = ArrayList<BoardTile>()
-        for (d in divs) {
-            val t = d[2] / 0.77
+        for (d in valid) {
+            if (cal > 0 && (d[2] < 0.8 * cal || d[2] > 1.2 * cal)) continue
+            val t = (if (cal > 0) cal else d[2]) / 0.77
             val hz = d[3] > 0.5
             var ca = 0
             var cb = 0
