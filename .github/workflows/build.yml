@@ -52,8 +52,8 @@ jobs:
                   applicationId 'com.domino.helper'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -101,24 +101,24 @@ jobs:
                   l.setPadding(48, 120, 48, 48)
                   status = TextView(this)
                   status.textSize = 18f
-                  status.text = "الخطوة 1: اسمح بالعرض فوق التطبيقات، ثم الخطوة 2: تشغيل"
+                  status.text = "1) allow overlay  2) start  then open the game"
                   val b1 = Button(this)
-                  b1.text = "1) السماح بالعرض فوق التطبيقات"
+                  b1.text = "1) Allow display over other apps"
                   b1.setOnClickListener {
                       startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
                   }
                   val b2 = Button(this)
-                  b2.text = "2) تشغيل"
+                  b2.text = "2) Start"
                   b2.setOnClickListener {
                       if (!Settings.canDrawOverlays(this)) {
-                          status.text = "اضغط الزر 1 أول وفعّل الصلاحية"
+                          status.text = "Press button 1 first and enable the permission"
                       } else {
                           val m = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                           startActivityForResult(m.createScreenCaptureIntent(), 1)
                       }
                   }
                   val b3 = Button(this)
-                  b3.text = "إيقاف"
+                  b3.text = "Stop"
                   b3.setOnClickListener { stopService(Intent(this, CaptureService::class.java)) }
                   l.addView(status)
                   l.addView(b1)
@@ -139,6 +139,481 @@ jobs:
               }
           }
           EOF
+          cat > app/src/main/java/com/domino/helper/Analyzer.kt <<'EOF'
+          package com.domino.helper
+
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+
+          class HandTile(val x0: Int, val x1: Int, val y0: Int, val y1: Int, val a: Int, val b: Int, val playable: Boolean)
+          class BoardTile(val cx: Int, val cy: Int, val t: Int, val vertTile: Boolean, val a: Int, val b: Int)
+          class FrameInfo(val hand: List<HandTile>, val board: List<BoardTile>, val opp: Int, val popup: Boolean)
+
+          object Analyzer {
+              private val DX = intArrayOf(1, -1, 0, 0)
+              private val DY = intArrayOf(0, 0, 1, -1)
+
+              fun lum(c: Int): Int = (((c shr 16) and 255) + ((c shr 8) and 255) + (c and 255)) / 3
+
+              fun sat(c: Int): Int {
+                  val r = (c shr 16) and 255
+                  val g = (c shr 8) and 255
+                  val b = c and 255
+                  return max(r, max(g, b)) - min(r, min(g, b))
+              }
+
+              private fun isBody(c: Int): Boolean {
+                  val l = lum(c)
+                  val s = sat(c)
+                  return (l > 150 && s < 40) || (l in 46..119 && s < 14)
+              }
+
+              private fun isDark(c: Int): Boolean = lum(c) < 70 && sat(c) < 22
+
+              fun analyze(px: IntArray, st: Int, w: Int, h: Int): FrameInfo {
+                  val hand = detectHand(px, st, w, h)
+                  val opp = countOpp(px, st, w, h)
+                  val y0 = (h * 0.27).toInt()
+                  val y1 = (h * 0.72).toInt()
+                  var dark = 0
+                  var total = 0
+                  var y = y0
+                  while (y < y1) {
+                      var x = 0
+                      while (x < w) {
+                          if (lum(px[y * st + x]) < 35) dark++
+                          total++
+                          x += 4
+                      }
+                      y += 4
+                  }
+                  if (dark > total * 0.04) return FrameInfo(hand, emptyList(), opp, true)
+                  return FrameInfo(hand, detectBoard(px, st, w, h), opp, false)
+              }
+
+              private fun countPips(px: IntArray, st: Int, x0: Int, y0: Int, x1: Int, y1: Int, thr: Int, minA: Int, maxA: Int): Int {
+                  val w = x1 - x0
+                  val h = y1 - y0
+                  if (w <= 2 || h <= 2) return 0
+                  val seen = BooleanArray(w * h)
+                  val stack = IntArray(w * h)
+                  var count = 0
+                  for (yy in 0 until h) {
+                      for (xx in 0 until w) {
+                          val i0 = yy * w + xx
+                          if (seen[i0]) continue
+                          seen[i0] = true
+                          if (lum(px[(y0 + yy) * st + x0 + xx]) >= thr) continue
+                          var sp = 0
+                          stack[sp++] = i0
+                          var area = 0
+                          while (sp > 0) {
+                              val cur = stack[--sp]
+                              area++
+                              val cx = cur % w
+                              val cy = cur / w
+                              for (k in 0..3) {
+                                  val nx = cx + DX[k]
+                                  val ny = cy + DY[k]
+                                  if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue
+                                  val ni = ny * w + nx
+                                  if (seen[ni]) continue
+                                  seen[ni] = true
+                                  if (lum(px[(y0 + ny) * st + x0 + nx]) >= thr) continue
+                                  stack[sp++] = ni
+                              }
+                          }
+                          if (area in minA..maxA) count++
+                      }
+                  }
+                  return min(count, 6)
+              }
+
+              private fun detectHand(px: IntArray, st: Int, w: Int, h: Int): List<HandTile> {
+                  val y0 = (h * 0.72).toInt()
+                  val y1 = (h * 0.88).toInt()
+                  val cols = IntArray(w)
+                  for (y in y0 until y1) {
+                      val row = y * st
+                      for (x in 0 until w) if (isBody(px[row + x])) cols[x]++
+                  }
+                  val need = ((y1 - y0) * 0.12).toInt()
+                  val runs = ArrayList<IntArray>()
+                  var s = -1
+                  for (x in 0..w) {
+                      val on = x < w && cols[x] > need
+                      if (on && s < 0) s = x
+                      if (!on && s >= 0) {
+                          runs.add(intArrayOf(s, x))
+                          s = -1
+                      }
+                  }
+                  val merged = ArrayList<IntArray>()
+                  for (r in runs) {
+                      if (merged.isNotEmpty() && r[0] - merged[merged.size - 1][1] < 4) {
+                          merged[merged.size - 1][1] = r[1]
+                      } else {
+                          merged.add(r)
+                      }
+                  }
+                  val out = ArrayList<HandTile>()
+                  for (r in merged) {
+                      val x0 = r[0]
+                      val x1 = r[1]
+                      val tw = x1 - x0
+                      if (tw < w * 0.07) continue
+                      var ty0 = -1
+                      var ty1 = -1
+                      for (y in y0 until y1) {
+                          var c = 0
+                          for (x in x0 until x1) if (isBody(px[y * st + x])) c++
+                          if (c > tw * 0.5) {
+                              if (ty0 < 0) ty0 = y
+                              ty1 = y
+                          }
+                      }
+                      if (ty0 < 0 || ty1 - ty0 < tw) continue
+                      var sum = 0L
+                      var n = 0
+                      var yy = ty0
+                      while (yy <= ty1) {
+                          var xx = x0
+                          while (xx < x1) {
+                              val c = px[yy * st + xx]
+                              if (isBody(c)) {
+                                  sum += lum(c)
+                                  n++
+                              }
+                              xx += 2
+                          }
+                          yy += 2
+                      }
+                      if (n == 0) continue
+                      val base = (sum / n).toInt()
+                      val thr = base * 45 / 100
+                      val mid = (ty0 + ty1) / 2
+                      val ins = max(4, tw / 18)
+                      val mg = max(6, tw / 20)
+                      val minA = max(4, tw * tw / 130)
+                      val maxA = tw * tw / 18
+                      val ca = countPips(px, st, x0 + ins, ty0 + ins, x1 - ins, mid - mg, thr, minA, maxA)
+                      val cb = countPips(px, st, x0 + ins, mid + mg, x1 - ins, ty1 - ins, thr, minA, maxA)
+                      out.add(HandTile(x0, x1, ty0, ty1, ca, cb, base > 150))
+                  }
+                  return out
+              }
+
+              private fun countOpp(px: IntArray, st: Int, w: Int, h: Int): Int {
+                  val y = (h * 0.2434).toInt()
+                  val counts = IntArray(15)
+                  for (dy in intArrayOf(-6, 0, 6)) {
+                      var n = 0
+                      var s = -1
+                      for (x in (w * 0.30).toInt()..(w * 0.80).toInt()) {
+                          val c = px[(y + dy) * st + x]
+                          val on = lum(c) > 190 && sat(c) < 45
+                          if (on && s < 0) s = x
+                          if (!on && s >= 0) {
+                              if (x - s > w * 0.012) n++
+                              s = -1
+                          }
+                      }
+                      if (n < counts.size) counts[n]++
+                  }
+                  var best = 0
+                  for (i in counts.indices) if (counts[i] > counts[best]) best = i
+                  return best
+              }
+
+              private fun detectBoard(px: IntArray, st: Int, w: Int, h: Int): List<BoardTile> {
+                  val by0 = (h * 0.27).toInt()
+                  val by1 = (h * 0.72).toInt()
+                  val bh = by1 - by0
+                  val lab = IntArray(w * bh)
+                  val stack = IntArray(w * bh)
+                  val segs = ArrayList<IntArray>()
+                  val blobs = ArrayList<DoubleArray>()
+                  val thick = max(4, w / 200)
+                  val minBlob = max(8, (30.0 * w * w / (1171.0 * 1171.0)).toInt())
+                  var next = 0
+                  for (yy in 0 until bh) {
+                      for (xx in 0 until w) {
+                          val i0 = yy * w + xx
+                          if (lab[i0] != 0) continue
+                          if (!isDark(px[(by0 + yy) * st + xx])) continue
+                          next++
+                          var sp = 0
+                          stack[sp++] = i0
+                          lab[i0] = next
+                          var mnx = xx
+                          var mxx = xx
+                          var mny = yy
+                          var mxy = yy
+                          var sx = 0L
+                          var sy = 0L
+                          var area = 0
+                          while (sp > 0) {
+                              val cur = stack[--sp]
+                              val cx = cur % w
+                              val cy = cur / w
+                              area++
+                              sx += cx
+                              sy += cy
+                              if (cx < mnx) mnx = cx
+                              if (cx > mxx) mxx = cx
+                              if (cy < mny) mny = cy
+                              if (cy > mxy) mxy = cy
+                              for (k in 0..3) {
+                                  val nx = cx + DX[k]
+                                  val ny = cy + DY[k]
+                                  if (nx < 0 || nx >= w || ny < 0 || ny >= bh) continue
+                                  val ni = ny * w + nx
+                                  if (lab[ni] != 0) continue
+                                  if (!isDark(px[(by0 + ny) * st + nx])) continue
+                                  lab[ni] = next
+                                  stack[sp++] = ni
+                              }
+                          }
+                          val cw = mxx - mnx + 1
+                          val ch = mxy - mny + 1
+                          val lo = min(cw, ch)
+                          val hi = max(cw, ch)
+                          if (lo <= thick && hi >= w * 0.015 && area >= 0.5 * cw * ch) {
+                              segs.add(intArrayOf(mnx, by0 + mny, mxx, by0 + mxy, if (cw > ch) 1 else 0))
+                          } else if (area >= minBlob && cw.toDouble() / ch in 0.6..1.6) {
+                              blobs.add(doubleArrayOf(sx.toDouble() / area, by0 + sy.toDouble() / area, area.toDouble()))
+                          }
+                      }
+                  }
+                  val pairs = ArrayList<DoubleArray>()
+                  for (i in segs.indices) {
+                      for (j in i + 1 until segs.size) {
+                          val p = segs[i]
+                          val q = segs[j]
+                          if (p[4] != q[4]) continue
+                          val hz = p[4] == 1
+                          val perp = if (hz) abs((p[1] + p[3]) - (q[1] + q[3])) / 2 else abs((p[0] + p[2]) - (q[0] + q[2])) / 2
+                          if (perp > 4) continue
+                          val gap = if (hz) max(p[0], q[0]) - min(p[2], q[2]) else max(p[1], q[1]) - min(p[3], q[3])
+                          val lp = if (hz) p[2] - p[0] + 1 else p[3] - p[1] + 1
+                          val lq = if (hz) q[2] - q[0] + 1 else q[3] - q[1] + 1
+                          if (gap < -2 || gap > 0.8 * max(lp, lq)) continue
+                          if (lp > 1.7 * lq || lq > 1.7 * lp) continue
+                          pairs.add(doubleArrayOf(gap.toDouble(), i.toDouble(), j.toDouble()))
+                      }
+                  }
+                  pairs.sortBy { it[0] }
+                  val used = HashSet<Int>()
+                  val divs = ArrayList<DoubleArray>()
+                  for (pr in pairs) {
+                      val i = pr[1].toInt()
+                      val j = pr[2].toInt()
+                      if (used.contains(i) || used.contains(j)) continue
+                      used.add(i)
+                      used.add(j)
+                      val p = segs[i]
+                      val q = segs[j]
+                      val x0 = min(p[0], q[0])
+                      val y0 = min(p[1], q[1])
+                      val x1 = max(p[2], q[2])
+                      val y1 = max(p[3], q[3])
+                      val hz = p[4] == 1
+                      divs.add(doubleArrayOf(((x0 + x1) / 2).toDouble(), ((y0 + y1) / 2).toDouble(), (if (hz) x1 - x0 + 1 else y1 - y0 + 1).toDouble(), if (hz) 1.0 else 0.0))
+                  }
+                  for (i in segs.indices) {
+                      if (used.contains(i)) continue
+                      val p = segs[i]
+                      val hz = p[4] == 1
+                      val len = if (hz) p[2] - p[0] + 1 else p[3] - p[1] + 1
+                      if (len >= w * 0.04) divs.add(doubleArrayOf(((p[0] + p[2]) / 2).toDouble(), ((p[1] + p[3]) / 2).toDouble(), len.toDouble(), if (hz) 1.0 else 0.0))
+                  }
+                  val out = ArrayList<BoardTile>()
+                  for (d in divs) {
+                      val t = d[2] / 0.77
+                      val hz = d[3] > 0.5
+                      var ca = 0
+                      var cb = 0
+                      for (b in blobs) {
+                          val r = b[2] / (t * t)
+                          if (r < 0.012 || r > 0.06) continue
+                          val dx = b[0] - d[0]
+                          val dy = b[1] - d[1]
+                          if (hz) {
+                              if (abs(dx) > 0.5 * t || abs(dy) > t) continue
+                              if (dy < -0.04 * t) ca++ else if (dy > 0.04 * t) cb++
+                          } else {
+                              if (abs(dy) > 0.5 * t || abs(dx) > t) continue
+                              if (dx < -0.04 * t) ca++ else if (dx > 0.04 * t) cb++
+                          }
+                      }
+                      out.add(BoardTile(d[0].toInt(), d[1].toInt(), t.toInt(), hz, min(ca, 6), min(cb, 6)))
+                  }
+                  return out
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/domino/helper/Engine.kt <<'EOF'
+          package com.domino.helper
+
+          import java.util.Random
+
+          class Move(val tile: HandTile, val endIdx: Int, val score: Double, val avgOpp: Double)
+          class Target(val ex: Float, val ey: Float, val ox: Float, val oy: Float, val t: Float)
+
+          object Engine {
+              fun id(a: Int, b: Int): Int {
+                  val lo = minOf(a, b)
+                  val hi = maxOf(a, b)
+                  return hi * (hi + 1) / 2 + lo
+              }
+
+              fun computeEnds(board: List<BoardTile>, prev: IntArray?): IntArray? {
+                  if (board.isEmpty()) return null
+                  val cnt = IntArray(7)
+                  for (t in board) {
+                      cnt[t.a]++
+                      cnt[t.b]++
+                  }
+                  val odd = ArrayList<Int>()
+                  for (n in 0..6) if (cnt[n] % 2 == 1) odd.add(n)
+                  if (odd.size == 2) return intArrayOf(odd[0], odd[1])
+                  if (odd.isEmpty()) {
+                      if (board.size == 1) return intArrayOf(board[0].a, board[0].a)
+                      if (prev != null && cnt[prev[0]] > 0) return intArrayOf(prev[0], prev[0])
+                  }
+                  return null
+              }
+
+              fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int): Move? {
+                  if (hand.isEmpty()) return null
+                  if (board.isEmpty()) {
+                      var bt: HandTile? = null
+                      var bs = -1
+                      for (t in hand) {
+                          val s = (if (t.a == t.b) 100 else 0) + t.a + t.b
+                          if (s > bs) {
+                              bs = s
+                              bt = t
+                          }
+                      }
+                      return Move(bt!!, -1, bs.toDouble(), 0.0)
+                  }
+                  if (ends == null) {
+                      var bt: HandTile? = null
+                      var bs = -1
+                      for (t in hand) {
+                          if (!t.playable) continue
+                          if (t.a + t.b > bs) {
+                              bs = t.a + t.b
+                              bt = t
+                          }
+                      }
+                      return if (bt == null) null else Move(bt, -1, bs.toDouble(), 0.0)
+                  }
+                  val known = BooleanArray(28)
+                  for (t in hand) known[id(t.a, t.b)] = true
+                  for (t in board) known[id(t.a, t.b)] = true
+                  val unk = ArrayList<Int>()
+                  for (i in 0 until 28) if (!known[i]) unk.add(i)
+                  val lo = IntArray(28)
+                  val hi = IntArray(28)
+                  var k = 0
+                  for (h in 0..6) for (l in 0..h) {
+                      lo[k] = l
+                      hi[k] = h
+                      k++
+                  }
+                  val tiles = ArrayList<HandTile>()
+                  val idxs = ArrayList<Int>()
+                  val newEnds = ArrayList<IntArray>()
+                  for (t in hand) {
+                      for (i in 0..1) {
+                          if (i == 1 && ends[0] == ends[1]) continue
+                          if (t.a != ends[i] && t.b != ends[i]) continue
+                          val v = if (t.a == ends[i]) t.b else t.a
+                          val ne = if (i == 0) intArrayOf(v, ends[1]) else intArrayOf(ends[0], v)
+                          tiles.add(t)
+                          idxs.add(i)
+                          newEnds.add(ne)
+                      }
+                  }
+                  if (tiles.isEmpty()) return null
+                  val n = minOf(opp, unk.size)
+                  val sums = DoubleArray(tiles.size)
+                  val rnd = Random(7)
+                  val samples = 150
+                  val pool = IntArray(unk.size)
+                  for (s in 0 until samples) {
+                      for (i in pool.indices) pool[i] = unk[i]
+                      for (i in 0 until n) {
+                          val j = i + rnd.nextInt(pool.size - i)
+                          val tmp = pool[i]
+                          pool[i] = pool[j]
+                          pool[j] = tmp
+                      }
+                      for (m in tiles.indices) {
+                          val ne = newEnds[m]
+                          var c = 0
+                          for (i in 0 until n) {
+                              val tl = lo[pool[i]]
+                              val th = hi[pool[i]]
+                              if (tl == ne[0] || tl == ne[1] || th == ne[0] || th == ne[1]) c++
+                          }
+                          sums[m] += c.toDouble()
+                      }
+                  }
+                  var bm = 0
+                  var bsc = -1e9
+                  var bavg = 0.0
+                  for (m in tiles.indices) {
+                      val avg = sums[m] / samples
+                      val t = tiles[m]
+                      val sc = -3.0 * avg + 0.4 * (t.a + t.b) + (if (t.a == t.b) 1.0 else 0.0)
+                      if (sc > bsc) {
+                          bsc = sc
+                          bm = m
+                          bavg = avg
+                      }
+                  }
+                  return Move(tiles[bm], idxs[bm], bsc, bavg)
+              }
+
+              fun target(px: IntArray, st: Int, w: Int, h: Int, board: List<BoardTile>, v: Int): Target? {
+                  var fallback: Target? = null
+                  for (bt in board) {
+                      for (side in 0..1) {
+                          val value = if (side == 0) bt.a else bt.b
+                          if (value != v) continue
+                          val sg = if (side == 0) -1 else 1
+                          val ox = if (bt.vertTile) 0 else sg
+                          val oy = if (bt.vertTile) sg else 0
+                          val ex = bt.cx + ox * bt.t
+                          val ey = bt.cy + oy * bt.t
+                          val tg = Target(ex.toFloat(), ey.toFloat(), ox.toFloat(), oy.toFloat(), bt.t.toFloat())
+                          if (fallback == null) fallback = tg
+                          if (isFree(px, st, w, h, ex, ey, ox, oy, bt.t)) return tg
+                      }
+                  }
+                  return fallback
+              }
+
+              private fun isFree(px: IntArray, st: Int, w: Int, h: Int, ex: Int, ey: Int, ox: Int, oy: Int, t: Int): Boolean {
+                  val lats = doubleArrayOf(-0.2, 0.0, 0.2)
+                  val axs = doubleArrayOf(0.15, 0.3)
+                  for (lat in lats) {
+                      for (ax in axs) {
+                          val x = (ex + ox * ax * t + (-oy) * lat * t).toInt()
+                          val y = (ey + oy * ax * t + ox * lat * t).toInt()
+                          if (x < 0 || x >= w || y < 0 || y >= h) continue
+                          val c = px[y * st + x]
+                          if (Analyzer.lum(c) > 170 && Analyzer.sat(c) < 45) return false
+                      }
+                  }
+                  return true
+              }
+          }
+          EOF
           cat > app/src/main/java/com/domino/helper/CaptureService.kt <<'EOF'
           package com.domino.helper
 
@@ -155,12 +630,14 @@ jobs:
           import android.graphics.Paint
           import android.graphics.Path
           import android.graphics.PixelFormat
+          import android.graphics.RectF
           import android.hardware.display.DisplayManager
           import android.media.ImageReader
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
           import android.os.Build
           import android.os.Handler
+          import android.os.HandlerThread
           import android.os.IBinder
           import android.os.Looper
           import android.util.DisplayMetrics
@@ -168,30 +645,59 @@ jobs:
           import android.view.WindowManager
 
           class OverlayView(c: Context) : View(c) {
-              var text = "starting"
+              var l1 = "starting"
+              var l2 = ""
+              var l3 = ""
+              var handRect: RectF? = null
+              var handArrow: FloatArray? = null
+              var boardArrow: FloatArray? = null
               private val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
               override fun onDraw(cv: Canvas) {
+                  val loc = IntArray(2)
+                  getLocationOnScreen(loc)
+                  cv.save()
+                  cv.translate(-loc[0].toFloat(), -loc[1].toFloat())
                   p.style = Paint.Style.FILL
-                  p.color = Color.argb(180, 0, 0, 0)
-                  cv.drawRect(0f, 80f, width.toFloat(), 170f, p)
+                  p.color = Color.argb(190, 0, 0, 0)
+                  cv.drawRect(0f, 100f, width.toFloat(), 270f, p)
                   p.color = Color.WHITE
-                  p.textSize = 36f
-                  cv.drawText(text, 20f, 140f, p)
-                  arrow(cv, width * 0.5f, height * 0.80f)
-                  arrow(cv, width * 0.5f, height * 0.45f)
+                  p.textSize = 34f
+                  cv.drawText(l1, 16f, 148f, p)
+                  p.color = Color.YELLOW
+                  cv.drawText(l2, 16f, 196f, p)
+                  p.color = Color.LTGRAY
+                  p.textSize = 26f
+                  cv.drawText(l3, 16f, 244f, p)
+                  val r = handRect
+                  if (r != null) {
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 8f
+                      p.color = Color.rgb(255, 214, 0)
+                      cv.drawRoundRect(r, 14f, 14f, p)
+                  }
+                  val ha = handArrow
+                  if (ha != null) arrow(cv, ha[0], ha[1], 0f, 1f, ha[2])
+                  val ba = boardArrow
+                  if (ba != null) arrow(cv, ba[0], ba[1], ba[2], ba[3], ba[4])
+                  cv.restore()
               }
 
-              private fun arrow(cv: Canvas, x: Float, y: Float) {
-                  p.color = Color.RED
+              private fun arrow(cv: Canvas, tx: Float, ty: Float, dx: Float, dy: Float, len: Float) {
+                  val hl = len * 0.38f
+                  p.color = Color.rgb(255, 40, 40)
                   p.style = Paint.Style.STROKE
-                  p.strokeWidth = 14f
-                  cv.drawLine(x, y - 140f, x, y - 30f, p)
+                  p.strokeWidth = 16f
+                  cv.drawLine(tx - dx * len, ty - dy * len, tx - dx * hl, ty - dy * hl, p)
                   p.style = Paint.Style.FILL
+                  val bx = tx - dx * hl
+                  val by = ty - dy * hl
+                  val px = -dy
+                  val py = dx
                   val path = Path()
-                  path.moveTo(x - 40f, y - 50f)
-                  path.lineTo(x + 40f, y - 50f)
-                  path.lineTo(x, y)
+                  path.moveTo(tx, ty)
+                  path.lineTo(bx + px * len * 0.28f, by + py * len * 0.28f)
+                  path.lineTo(bx - px * len * 0.28f, by - py * len * 0.28f)
                   path.close()
                   cv.drawPath(path, p)
               }
@@ -202,9 +708,18 @@ jobs:
               private var reader: ImageReader? = null
               private var view: OverlayView? = null
               private var wm: WindowManager? = null
-              private val h = Handler(Looper.getMainLooper())
+              private val ui = Handler(Looper.getMainLooper())
+              private var worker: HandlerThread? = null
+              private var bg: Handler? = null
               private var w = 0
               private var hh = 0
+              private var buf: IntArray? = null
+              private var bufSt = 0
+              private var lastSig = ""
+              private var stable = 0
+              private var lastF: FrameInfo? = null
+              private var prevEnds: IntArray? = null
+              @Volatile private var running = false
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -229,7 +744,7 @@ jobs:
                   proj = mp
                   mp.registerCallback(object : MediaProjection.Callback() {
                       override fun onStop() { stopSelf() }
-                  }, h)
+                  }, ui)
                   val dm = DisplayMetrics()
                   val wmg = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   wm = wmg
@@ -252,40 +767,126 @@ jobs:
                           WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                       PixelFormat.TRANSLUCENT)
                   wmg.addView(v, lp)
-                  h.post(tick)
+                  val t = HandlerThread("analyzer")
+                  t.start()
+                  worker = t
+                  val b = Handler(t.looper)
+                  bg = b
+                  running = true
+                  b.post(tick)
                   return START_NOT_STICKY
+              }
+
+              private fun show(l1: String, l2: String, l3: String, hr: RectF?, ha: FloatArray?, ba: FloatArray?) {
+                  ui.post {
+                      val v = view
+                      if (v != null) {
+                          v.l1 = l1
+                          v.l2 = l2
+                          v.l3 = l3
+                          v.handRect = hr
+                          v.handArrow = ha
+                          v.boardArrow = ba
+                          v.invalidate()
+                      }
+                  }
+              }
+
+              private fun fmtHand(f: FrameInfo): String {
+                  val sb = StringBuilder("H:")
+                  for (t in f.hand) {
+                      sb.append(t.a).append("-").append(t.b)
+                      if (!t.playable) sb.append("x")
+                      sb.append(" ")
+                  }
+                  return sb.toString()
+              }
+
+              private fun work() {
+                  val img = reader?.acquireLatestImage()
+                  var f: FrameInfo? = null
+                  if (img != null) {
+                      val pl = img.planes[0]
+                      val st = pl.rowStride / pl.pixelStride
+                      val bmp = Bitmap.createBitmap(st, img.height, Bitmap.Config.ARGB_8888)
+                      bmp.copyPixelsFromBuffer(pl.buffer)
+                      img.close()
+                      var b = buf
+                      if (b == null || b.size != st * hh) {
+                          b = IntArray(st * hh)
+                          buf = b
+                      }
+                      bufSt = st
+                      bmp.getPixels(b, 0, st, 0, 0, st, hh)
+                      bmp.recycle()
+                      f = Analyzer.analyze(b, st, w, hh)
+                      val sig = StringBuilder()
+                      for (t in f.hand) sig.append(t.a).append(t.b).append(if (t.playable) "p" else "n").append(",")
+                      sig.append("|")
+                      for (t in f.board) sig.append(t.a).append(t.b).append("@").append(t.cx / 20).append("/").append(t.cy / 20).append(",")
+                      sig.append("|").append(f.opp).append(f.popup)
+                      val s = sig.toString()
+                      if (s == lastSig) stable++ else {
+                          lastSig = s
+                          stable = 1
+                      }
+                      lastF = f
+                  } else {
+                      f = lastF
+                      if (f != null) stable++
+                  }
+                  val fr = f ?: return
+                  val px = buf ?: return
+                  if (fr.popup) {
+                      show("popup / draw screen", "", "", null, null, null)
+                      return
+                  }
+                  if (stable < 2) return
+                  if (fr.board.isEmpty()) prevEnds = null
+                  val ends = Engine.computeEnds(fr.board, prevEnds)
+                  if (ends != null) prevEnds = ends
+                  val l1 = fmtHand(fr) + " O:" + fr.opp
+                  val l3 = "B:" + fr.board.size + " E:" + (if (ends == null) "?" else ends[0].toString() + "|" + ends[1].toString())
+                  val mv = Engine.best(fr.hand, fr.board, ends, fr.opp)
+                  if (mv == null) {
+                      show(l1, if (fr.hand.isEmpty()) "no hand found" else "no move: draw / pass", l3, null, null, null)
+                      return
+                  }
+                  val tl = mv.tile
+                  val rect = RectF((tl.x0 - 8).toFloat(), (tl.y0 - 8).toFloat(), (tl.x1 + 8).toFloat(), (tl.y1 + 8).toFloat())
+                  val tw = (tl.x1 - tl.x0).toFloat()
+                  val ha = floatArrayOf((tl.x0 + tl.x1) / 2f, tl.y0 - 18f, tw * 0.8f)
+                  var ba: FloatArray? = null
+                  var txt = "PLAY " + tl.a + "-" + tl.b
+                  if (mv.endIdx >= 0 && ends != null) {
+                      val tg = Engine.target(px, bufSt, w, hh, fr.board, ends[mv.endIdx])
+                      txt += " on end " + ends[mv.endIdx]
+                      if (tg != null) {
+                          val len = tg.t * 0.9f
+                          ba = floatArrayOf(tg.ex + tg.ox * tg.t * 0.1f, tg.ey + tg.oy * tg.t * 0.1f, -tg.ox, -tg.oy, len)
+                      }
+                  } else if (fr.board.isEmpty()) {
+                      txt += " (first move)"
+                  }
+                  show(l1, txt, l3, rect, ha, ba)
               }
 
               private val tick = object : Runnable {
                   override fun run() {
-                      val img = reader?.acquireLatestImage()
-                      if (img != null) {
-                          val pl = img.planes[0]
-                          val rw = pl.rowStride / pl.pixelStride
-                          val bmp = Bitmap.createBitmap(rw, img.height, Bitmap.Config.ARGB_8888)
-                          bmp.copyPixelsFromBuffer(pl.buffer)
-                          img.close()
-                          var white = 0
-                          var y = (hh * 0.75).toInt()
-                          while (y < hh) {
-                              var x = 0
-                              while (x < w) {
-                                  val c = bmp.getPixel(x, y)
-                                  if (Color.red(c) > 200 && Color.green(c) > 200 && Color.blue(c) > 200) white++
-                                  x += 4
-                              }
-                              y += 4
-                          }
-                          bmp.recycle()
-                          view?.text = "frame " + w + "x" + hh + " ok | white=" + white
-                          view?.invalidate()
+                      if (!running) return
+                      try {
+                          work()
+                      } catch (e: Throwable) {
+                          show("error", e.toString(), "", null, null, null)
                       }
-                      h.postDelayed(this, 1000)
+                      bg?.postDelayed(this, 700)
                   }
               }
 
               override fun onDestroy() {
-                  h.removeCallbacks(tick)
+                  running = false
+                  bg?.removeCallbacksAndMessages(null)
+                  worker?.quitSafely()
                   try {
                       view?.let { wm?.removeView(it) }
                   } catch (e: Exception) {
