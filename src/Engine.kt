@@ -1,10 +1,16 @@
 package com.domino.helper
 
-import java.util.Random
 import java.util.HashMap
+import java.util.Locale
+import java.util.Random
 
-class Move(val tile: HandTile, val endIdx: Int, val score: Double, val avgOpp: Double, val reason: String = "")
+// One move. endIdx: which table end it goes on (0 or 1), -1 = opening move.
+// score: the ranking value. pts: average points won (+) or lost (-). reason: short text for the screen.
+class Move(val tile: HandTile, val endIdx: Int, val score: Double, val pts: Double, val reason: String = "")
+
 class Knowledge {
+    // hard[v]: the opponent holds NO tile with the value v, so such tiles never go into its sampled hand
+    // soft[v]: the opponent probably holds none of them (a small penalty only)
     val hard = BooleanArray(7)
     val soft = BooleanArray(7)
     fun clear() {
@@ -19,14 +25,39 @@ class Knowledge {
         return sb.toString().trim()
     }
 }
+
 class Target(val ex: Float, val ey: Float, val ox: Float, val oy: Float, val t: Float)
 
 object Engine {
+    // every move the last analysis looked at, best first (shown on the screen)
+    var lastAll: List<Move> = emptyList()
+    // a warning about the last analysis; "" when everything agreed
+    var lastNote: String = ""
+    // how many random guesses the last analysis used (-1 = solved exactly, 0 = no search)
+    var lastSamples: Int = 0
+    // match model: this many points apart = about a 73% chance (logistic scale)
+    private const val MATCH_SCALE = 30.0
+
     fun id(a: Int, b: Int): Int {
         val lo = minOf(a, b)
         val hi = maxOf(a, b)
         return hi * (hi + 1) / 2 + lo
     }
+
+    // chance to win the whole match (first to 100) from these scores. A rough model: only its shape matters.
+    // A round that reaches 100 is worth 1.0, a round that hands the match to the opponent is worth 0.0.
+    fun matchValue(my: Int, opp: Int): Double {
+        if (my >= 100) return 1.0
+        if (opp >= 100) return 0.0
+        return 1.0 / (1.0 + Math.exp(-(my - opp) / MATCH_SCALE))
+    }
+
+    // what a finished round is worth to me: v = points I win (+) or lose (-)
+    fun roundValue(v: Int, myScore: Int, oppScore: Int): Double =
+        matchValue(myScore + Math.max(v, 0), oppScore + Math.max(-v, 0))
+
+    private fun reasonTxt(n: Int, pt: Double, winPct: Double, matchPct: Double): String =
+        String.format(Locale.US, "n%d  %+.1f pt  win %.0f%%  match %.0f%%", n, pt, winPct, matchPct)
 
     private fun consistent(hand: List<HandTile>, e1: Int, e2: Int): Boolean {
         for (t in hand) {
@@ -72,8 +103,11 @@ object Engine {
         return bestPair ?: par
     }
 
-    // mode: 0 normal, 1 safe, 2 aggressive
+    // level 0/1/2 = how long the analysis may think per move (100 / 200 / 280 ms)
     fun best(hand: List<HandTile>, board: List<BoardTile>, ends: IntArray?, opp: Int, kn: Knowledge, level: Int, myScore: Int, oppScore: Int): Move? {
+        lastAll = emptyList()
+        lastNote = ""
+        lastSamples = 0
         if (hand.isEmpty()) return null
         if (board.isEmpty()) {
             var bt: HandTile? = null
@@ -85,7 +119,7 @@ object Engine {
                     bt = t
                 }
             }
-            return Move(bt!!, -1, bs.toDouble(), 0.0, "first move: heaviest")
+            return Move(bt!!, -1, bs.toDouble(), bs.toDouble(), "first move: heaviest")
         }
         if (ends == null) {
             var bt: HandTile? = null
@@ -97,7 +131,7 @@ object Engine {
                     bt = t
                 }
             }
-            return if (bt == null) null else Move(bt, -1, bs.toDouble(), 0.0, "ends unknown")
+            return if (bt == null) null else Move(bt, -1, bs.toDouble(), bs.toDouble(), "ends unknown")
         }
         val known = BooleanArray(28)
         for (t in hand) known[id(t.a, t.b)] = true
@@ -130,36 +164,46 @@ object Engine {
             }
         }
         if (tiles.isEmpty()) return null
+        // one legal move: nothing to compare, so no search
+        if (tiles.size == 1) return Move(tiles[0], idxs[0], 0.0, 0.0, "only legal move")
         val n = minOf(opp, unk.size)
 
-        // endgame: stock empty -> opponent hand is known exactly
+        // endgame: the stock is empty, so the bot's hand is exactly the unseen tiles -> solve it exactly
         if (unk.size == n && hand.size <= 7 && n <= 7) {
             val r = solveEnd(hand, unk, lo, hi, ends, tiles, idxs, myScore, oppScore)
-            if (r != null) return r
+            if (r != null) {
+                lastSamples = -1
+                return r
+            }
         }
 
-        // Monte Carlo: guess the hidden hands many times, play every candidate move to the end of the game
-        // (both sides play legal moves at random) and keep the move with the best average points.
-        val cand = ArrayList<Int>()
-        for (u in unk) {
-            if (kn.hard[lo[u]] || kn.hard[hi[u]]) continue
-            cand.add(u)
-        }
-        val useCand = cand.size >= n
-        val samples = if (level == 0) 500 else if (level == 1) 1500 else 4000
+        // Monte Carlo: guess the bot's hidden hand many times, play every candidate move to the end of the round
+        // (both sides play random legal moves) and keep the move with the best match chance.
+        var cand = 0
+        for (u in unk) if (!(kn.hard[lo[u]] || kn.hard[hi[u]])) cand++
+        // hard facts that cannot all hold with this many bot tiles (they clash with each other or with the screen)
+        val forced = Math.max(0, n - cand)
+        val budgetNs = if (level == 0) 100_000_000L else if (level == 1) 200_000_000L else 280_000_000L
+        val startNs = System.nanoTime()
         val keys = DoubleArray(28)
         val rnd = Random(System.nanoTime())
         val total = DoubleArray(tiles.size)
+        val pts = DoubleArray(tiles.size)
         val wins = IntArray(tiles.size)
         val order = ArrayList<Int>()
         val oppH = IntArray(28)
         val stockA = IntArray(28)
         val myH = IntArray(28)
-        for (s in 0 until samples) {
+        var done = 0
+        while (done < 10000 && (done < 60 || System.nanoTime() - startNs < budgetNs)) {
+            // one random guess of the bot's hand. A tile a hard fact rules out goes last (taken only when forced),
+            // a tile a soft fact makes unlikely goes a little later. Every candidate sees the same guess (CRN).
             order.clear()
-            order.addAll(if (useCand) cand else unk)
-            for (u in order) {
-                keys[u] = rnd.nextDouble() + (if (kn.soft[lo[u]] || kn.soft[hi[u]]) 0.35 else 0.0)
+            order.addAll(unk)
+            for (u in unk) {
+                val ruledOut = kn.hard[lo[u]] || kn.hard[hi[u]]
+                val unlikely = kn.soft[lo[u]] || kn.soft[hi[u]]
+                keys[u] = rnd.nextDouble() + (if (unlikely) 0.35 else 0.0) + (if (ruledOut) 10.0 else 0.0)
             }
             java.util.Collections.sort(order, java.util.Comparator<Int> { x, y -> keys[x].compareTo(keys[y]) })
             val m = minOf(n, order.size)
@@ -188,13 +232,13 @@ object Engine {
                     myH[hn++] = id(o.a, o.b)
                 }
                 val ne = newEnds[mi]
-                // 2-ply: the opponent is assumed to play the reply that is worst for me, then random play.
+                // 2-ply: the bot is assumed to make the reply that is worst for me, then random play.
                 // If I have no tile left after this move, the round is over and there is no reply.
                 var worst = Int.MAX_VALUE
                 var anyReply = false
                 if (hn > 0) {
-                    for (k in 0 until m) {
-                        val oc = oppH[k]
+                    for (r in 0 until m) {
+                        val oc = oppH[r]
                         val ol = lo[oc]
                         val oh = hi[oc]
                         for (side in 0..1) {
@@ -208,7 +252,7 @@ object Engine {
                             val op2 = IntArray(28)
                             var c = 0
                             for (q in 0 until m) {
-                                if (q == k) continue
+                                if (q == r) continue
                                 op2[c] = oppH[q]
                                 c++
                             }
@@ -218,19 +262,24 @@ object Engine {
                     }
                 }
                 val v = if (anyReply) worst else rollout(myH.copyOf(), hn, oppH.copyOf(), m, stockA.copyOf(), sn, ne[0], ne[1], lo, hi, rnd)
-                var u = v.toDouble()
-                if (v > 0 && myScore + v >= 100) u += 60.0
-                if (v < 0 && oppScore - v >= 100) u -= 60.0
-                total[mi] += u
+                total[mi] += roundValue(v, myScore, oppScore)
+                pts[mi] += v.toDouble()
                 if (v > 0) wins[mi]++
             }
+            done++
         }
-        var bm = 0
-        for (mi in tiles.indices) if (total[mi] > total[bm]) bm = mi
-        val ev = total[bm] / samples
-        val wr = 100.0 * wins[bm] / samples
-        val why = "AI " + samples + " games: avg " + String.format("%+.1f", ev) + " pts, win " + String.format("%.0f", wr) + "%"
-        return Move(tiles[bm], idxs[bm], ev, 0.0, why)
+        lastSamples = done
+        val all = ArrayList<Move>()
+        for (mi in tiles.indices) {
+            val util = total[mi] / done
+            val pt = pts[mi] / done
+            val winPct = 100.0 * wins[mi] / done
+            all.add(Move(tiles[mi], idxs[mi], util, pt, reasonTxt(done, pt, winPct, 100.0 * util)))
+        }
+        all.sortByDescending { it.score }
+        lastAll = all
+        if (forced > 0) lastNote = "CHECK: earlier facts clash with the opponent's tile count, " + forced + " tile(s) guessed freely"
+        return all[0]
     }
 
     // plays one random game to the end; result = points I win (+) or lose (-)
@@ -326,7 +375,6 @@ object Engine {
         val opAll = (1 shl unk.size) - 1
         var bestV = Int.MIN_VALUE
         var bm = -1
-        var tie = 0
         for (mi in tiles.indices) {
             val t = tiles[mi]
             val hi2 = hand.indexOf(t)
@@ -342,12 +390,11 @@ object Engine {
                 bestV = adj
                 bm = mi
             }
-            tie++
         }
         if (bm < 0) return null
         val shown = if (bestV > 500) bestV - 1000 else if (bestV < -500) bestV + 1000 else bestV
         val txt = "endgame solved: " + (if (bestV > 500) "WIN GAME +" + shown else if (bestV < -500) "lose game " + shown else if (shown > 0) "win +" + shown else if (shown < 0) "lose " + shown else "draw") + " pts"
-        return Move(tiles[bm], idxs[bm], bestV.toDouble(), 0.0, txt)
+        return Move(tiles[bm], idxs[bm], bestV.toDouble(), shown.toDouble(), txt)
     }
 
     private fun pipSum(mask: Int, a: IntArray, b: IntArray): Int {
